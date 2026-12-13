@@ -110,11 +110,15 @@ class InferenceState:
         prompt_cache_bytes: int = 512 * 1024 * 1024,
         prompt_cache_entries: int = 8,
         vision: bool = False,
+        qwen4_ple_ssd_offload: bool = False,
+        context_limit_file: pathlib.Path | None = None,
     ):
         self.model_name = model_name
         if vision and (batching or speculative != "none" or kv_bits):
             raise ValueError("Vision does not support batching, speculative decoding or KV quantization.")
         self.vision = vision
+        self.qwen4_ple_ssd_offload = qwen4_ple_ssd_offload
+        self.context_limit_file = context_limit_file
         self.vision_runtime = None
         if vision:
             from mlx_flash_compress.vision_runtime import VisionRuntime
@@ -170,6 +174,18 @@ class InferenceState:
             "chat_template_kwargs": ["enable_thinking"] if controlled and not self.batching else [],
         }
 
+    def publish_context_limit(self):
+        if self.context_limit_file is None:
+            return
+        from mlx_flash_compress.model_context import publish_context
+
+        log = logger or __import__("logging").getLogger("mlx_flash")
+        try:
+            limit = publish_context(self.model_name, self.context_limit_file)
+            log.info("Published context limit for %s: %d tokens", self.model_name, limit)
+        except OSError as error:
+            log.warning("Could not publish context limit: %s", error)
+
     def load_model(self):
         """Load the model with memory checks."""
         if getattr(self, "vision", False):
@@ -202,6 +218,9 @@ class InferenceState:
 
         log.info("Loading model", extra={"model": self.model_name, "action": "model_load_start"})
 
+        if self.qwen4_ple_ssd_offload and not os.path.isdir(self.model_name):
+            raise ValueError("Qwen4 PLE SSD offload requires a local checkpoint directory.")
+
         # Pre-download with progress if not cached locally
         if not os.path.isdir(self.model_name):
             try:
@@ -224,7 +243,14 @@ class InferenceState:
             self._switch_progress["percent"] = 50
 
         t0 = time.monotonic()
-        self.model, self.tokenizer = load(self.model_name)
+        if self.qwen4_ple_ssd_offload:
+            from mlx_flash_compress.qwen4_ple_offload import offload_qwen4_ple
+
+            model, tokenizer = load(self.model_name, lazy=True)
+            table_count = offload_qwen4_ple(model, self.model_name)
+            log.info("Qwen4 PLE SSD offload attached to %d tables", table_count)
+        else:
+            model, tokenizer = load(self.model_name)
         mx.synchronize()
         load_time = time.monotonic() - t0
         log.info(
@@ -244,17 +270,18 @@ class InferenceState:
         log.info("Warming up (compiling Metal shaders)", extra={"action": "warmup_start"})
         t_warm = time.monotonic()
         warmup_prompt = "Hello"
-        if hasattr(self.tokenizer, "apply_chat_template"):
+        if hasattr(tokenizer, "apply_chat_template"):
             try:
-                warmup_prompt = self.tokenizer.apply_chat_template(
+                warmup_prompt = tokenizer.apply_chat_template(
                     [{"role": "user", "content": "Hi"}],
                     tokenize=False,
                     add_generation_prompt=True,
                 )
             except Exception:
                 pass
-        _ = generate(self.model, self.tokenizer, prompt=warmup_prompt, max_tokens=5, verbose=False)
+        _ = generate(model, tokenizer, prompt=warmup_prompt, max_tokens=5, verbose=False)
         mx.synchronize()
+        self.model, self.tokenizer = model, tokenizer
         log.info(
             "Warm-up done",
             extra={
@@ -1001,6 +1028,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             state.load_model()
             state._switch_progress = None
+            state.publish_context_limit()
             self._send_json(
                 {
                     "switched": True,
@@ -1326,6 +1354,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             self._send_json({"error": {"message": "Expected a JSON object", "type": "invalid_request_error"}}, 400)
             return
+        # OpenCode includes an empty tools field for text-only models.
+        if "tools" in data and data["tools"] in (None, []):
+            del data["tools"]
         try:
             validate_chat_request(data, vision=getattr(self.server_state, "vision", False))
             data["_mlx_response_format"] = parse_response_format(data.get("response_format"))
@@ -2076,6 +2107,14 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="Host to bind to")
     parser.add_argument("--preload", action="store_true", help="Load model immediately")
     parser.add_argument(
+        "--context-limit-file", type=pathlib.Path, help="Publish the model's declared context limit as a number"
+    )
+    parser.add_argument(
+        "--qwen4-ple-ssd-offload",
+        action="store_true",
+        help="Read Qwen4 text n-gram embedding rows from local safetensors on demand",
+    )
+    parser.add_argument(
         "--vision",
         action="store_true",
         help="Optional mlx-vlm image understanding; releases owned model after every request",
@@ -2132,6 +2171,8 @@ def main():
         parser.error(
             "--vision requires an explicit vision model and disables batching, speculation and KV quantization"
         )
+    if args.qwen4_ple_ssd_offload and (args.vision or not args.model or not os.path.isdir(args.model)):
+        parser.error("--qwen4-ple-ssd-offload requires a local Qwen4 text checkpoint directory")
 
     # Initialize structured logging
     global logger
@@ -2166,6 +2207,8 @@ def main():
         prompt_cache_bytes=args.prompt_cache_bytes,
         prompt_cache_entries=args.prompt_cache_entries,
         vision=args.vision,
+        qwen4_ple_ssd_offload=args.qwen4_ple_ssd_offload,
+        context_limit_file=args.context_limit_file,
     )
 
     logger.info(
@@ -2196,6 +2239,7 @@ def main():
     logger.info("Hardware telemetry started", extra={"action": "telemetry_start", "interval_ms": 1000})
 
     server = ThreadedHTTPServer((args.host, args.port), ChatHandler)
+    state.publish_context_limit()
     logger.info(
         "Server listening",
         extra={
@@ -2210,8 +2254,7 @@ def main():
         logger.info(
             f"Received {sig_name}, shutting down gracefully", extra={"action": "server_stop", "signal": sig_name}
         )
-        state.telemetry.stop_sampling()
-        server.shutdown()
+        raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, _graceful_shutdown)
     signal.signal(signal.SIGINT, _graceful_shutdown)
@@ -2219,9 +2262,10 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        logger.info("Shutting down", extra={"action": "server_stop"})
+        pass
+    finally:
         state.telemetry.stop_sampling()
-        server.shutdown()
+        server.server_close()
 
 
 if __name__ == "__main__":
