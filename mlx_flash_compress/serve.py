@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
@@ -93,6 +94,17 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    inference_worker = None
+
+    def run_inference(self, operation):
+        if self.inference_worker is None:
+            return operation()
+        return self.inference_worker.submit(operation).result()
+
+    def server_close(self):
+        super().server_close()
+        if self.inference_worker is not None:
+            self.inference_worker.shutdown(cancel_futures=True)
 
 
 class InferenceState:
@@ -749,6 +761,9 @@ class ChatHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Not found"}, 404)
 
     def do_POST(self):
+        if getattr(self.server_state, "qwen4_ple_ssd_offload", False) and self.path != "/shutdown":
+            self.server.run_inference(self._dispatch_post)
+            return
         if getattr(self.server_state, "vision", False) and self.path in (
             "/v1/chat/completions",
             "/v1/completions",
@@ -2229,25 +2244,8 @@ def main():
         },
     )
 
-    if args.preload:
-        state.load_model()
-
     ChatHandler.server_state = state
-
-    # Start hardware telemetry sampling
-    state.telemetry.start_sampling(interval_ms=1000)
-    logger.info("Hardware telemetry started", extra={"action": "telemetry_start", "interval_ms": 1000})
-
     server = ThreadedHTTPServer((args.host, args.port), ChatHandler)
-    state.publish_context_limit()
-    logger.info(
-        "Server listening",
-        extra={
-            "port": args.port,
-            "action": "server_start",
-            "model": args.model,
-        },
-    )
 
     def _graceful_shutdown(signum, frame):
         sig_name = signal.Signals(signum).name
@@ -2260,6 +2258,19 @@ def main():
     signal.signal(signal.SIGINT, _graceful_shutdown)
 
     try:
+        # Keep the SSD offload graph, sampling state and warm-up on one MLX thread.
+        if args.qwen4_ple_ssd_offload and not args.batching:
+            server.inference_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-inference")
+        if args.preload:
+            server.run_inference(state.load_model)
+
+        state.telemetry.start_sampling(interval_ms=1000)
+        logger.info("Hardware telemetry started", extra={"action": "telemetry_start", "interval_ms": 1000})
+        state.publish_context_limit()
+        logger.info(
+            "Server listening",
+            extra={"port": args.port, "action": "server_start", "model": args.model},
+        )
         server.serve_forever()
     except KeyboardInterrupt:
         pass
