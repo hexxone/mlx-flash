@@ -53,7 +53,9 @@ from mlx_flash_compress.log_config import setup_logging
 from mlx_flash_compress.memory_manager import MemoryManager, get_memory_state
 from mlx_flash_compress.openai_compat import (
     APIRequestError,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     api_capabilities,
+    chat_output_tokens,
     loads_json,
     parse_response_format,
     validate_chat_request,
@@ -124,6 +126,8 @@ class InferenceState:
         vision: bool = False,
         qwen4_ple_ssd_offload: bool = False,
         context_limit_file: pathlib.Path | None = None,
+        output_limit_file: pathlib.Path | None = None,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     ):
         self.model_name = model_name
         if vision and (batching or speculative != "none" or kv_bits):
@@ -131,6 +135,9 @@ class InferenceState:
         self.vision = vision
         self.qwen4_ple_ssd_offload = qwen4_ple_ssd_offload
         self.context_limit_file = context_limit_file
+        self.output_limit_file = output_limit_file
+        self.max_output_tokens = max_output_tokens
+        self.output_token_limit = max_output_tokens
         self.vision_runtime = None
         if vision:
             from mlx_flash_compress.vision_runtime import VisionRuntime
@@ -186,17 +193,19 @@ class InferenceState:
             "chat_template_kwargs": ["enable_thinking"] if controlled and not self.batching else [],
         }
 
-    def publish_context_limit(self):
-        if self.context_limit_file is None:
-            return
-        from mlx_flash_compress.model_context import publish_context
+    def publish_model_limits(self):
+        from mlx_flash_compress.model_context import publish_limits, resolve_limits
 
+        context, self.output_token_limit = resolve_limits(self.model_name, self.max_output_tokens)
         log = logger or __import__("logging").getLogger("mlx_flash")
         try:
-            limit = publish_context(self.model_name, self.context_limit_file)
-            log.info("Published context limit for %s: %d tokens", self.model_name, limit)
+            publish_limits(context, self.output_token_limit, self.context_limit_file, self.output_limit_file)
+            if self.context_limit_file is not None:
+                log.info("Published context limit for %s: %d tokens", self.model_name, context)
+            if self.output_limit_file is not None:
+                log.info("Published output limit for %s: %d tokens", self.model_name, self.output_token_limit)
         except OSError as error:
-            log.warning("Could not publish context limit: %s", error)
+            log.warning("Could not publish model token limits: %s", error)
 
     def load_model(self):
         """Load the model with memory checks."""
@@ -681,6 +690,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                             if getattr(getattr(self.server_state, "vision_runtime", None), "ready", False)
                             else ["text"],
                             "model": getattr(self.server_state, "model_name", "local"),
+                            "max_output_tokens": self.output_token_limit,
                             "capabilities": {
                                 "chat_completions": True,
                                 "structured_outputs": True,
@@ -873,6 +883,10 @@ class ChatHandler(BaseHTTPRequestHandler):
             if connection is not None:
                 connection.settimeout(previous_timeout)
 
+    @property
+    def output_token_limit(self):
+        return getattr(self.server_state, "output_token_limit", DEFAULT_MAX_OUTPUT_TOKENS)
+
     def _generate_simple_text(self, messages, max_tokens, temperature):
         state = self.server_state
         if state.batching and state.engine is not None:
@@ -899,9 +913,9 @@ class ChatHandler(BaseHTTPRequestHandler):
             chat = {
                 "messages": [{"role": "user", "content": data["prompt"]}],
                 "temperature": data.get("temperature", 0.7),
-                "max_tokens": data.get("max_tokens", 256),
+                "max_tokens": chat_output_tokens(data, self.output_token_limit),
             }
-            validate_chat_request(chat)
+            validate_chat_request(chat, output_token_limit=self.output_token_limit)
             result = self._generate_simple_text(chat["messages"], chat["max_tokens"], chat["temperature"])
             if result is None:
                 return
@@ -948,9 +962,9 @@ class ChatHandler(BaseHTTPRequestHandler):
                 "model": data.get("model", "local"),
                 "messages": messages,
                 "temperature": data.get("temperature", 0.7),
-                "max_completion_tokens": data.get("max_output_tokens", 256),
+                "max_completion_tokens": data.get("max_output_tokens", min(256, self.output_token_limit)),
             }
-            validate_chat_request(chat)
+            validate_chat_request(chat, output_token_limit=self.output_token_limit)
             result = self._generate_simple_text(messages, chat["max_completion_tokens"], chat["temperature"])
             if result is None:
                 return
@@ -1043,7 +1057,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             state.load_model()
             state._switch_progress = None
-            state.publish_context_limit()
+            state.publish_model_limits()
             self._send_json(
                 {
                     "switched": True,
@@ -1373,7 +1387,9 @@ class ChatHandler(BaseHTTPRequestHandler):
         if "tools" in data and data["tools"] in (None, []):
             del data["tools"]
         try:
-            validate_chat_request(data, vision=getattr(self.server_state, "vision", False))
+            validate_chat_request(
+                data, vision=getattr(self.server_state, "vision", False), output_token_limit=self.output_token_limit
+            )
             data["_mlx_response_format"] = parse_response_format(data.get("response_format"))
         except APIRequestError as error:
             self._send_json(
@@ -1449,7 +1465,7 @@ class ChatHandler(BaseHTTPRequestHandler):
 
     def _handle_chat_data(self, data, *, use_batch=False):
         messages = data.get("messages", [])
-        max_tokens = data.get("max_completion_tokens", data.get("max_tokens", 256))
+        max_tokens = chat_output_tokens(data, self.output_token_limit)
         temperature = data.get("temperature", 0.7)
         top_p = data.get("top_p", 1.0)
         top_k = data.get("top_k", 0)
@@ -2125,6 +2141,15 @@ def main():
         "--context-limit-file", type=pathlib.Path, help="Publish the model's declared context limit as a number"
     )
     parser.add_argument(
+        "--output-limit-file", type=pathlib.Path, help="Publish the model's output token budget as a number"
+    )
+    parser.add_argument(
+        "--max-output-tokens",
+        type=int,
+        default=DEFAULT_MAX_OUTPUT_TOKENS,
+        help="Server-wide maximum number of output tokens per request (default: %(default)s)",
+    )
+    parser.add_argument(
         "--qwen4-ple-ssd-offload",
         action="store_true",
         help="Read Qwen4 text n-gram embedding rows from local safetensors on demand",
@@ -2182,6 +2207,8 @@ def main():
         help="Safety margin in GB for memory management (default: 2.0)",
     )
     args = parser.parse_args()
+    if args.max_output_tokens < 1:
+        parser.error("--max-output-tokens must be positive")
     if args.vision and (not args.model or args.batching or args.speculative != "none" or args.kv_bits):
         parser.error(
             "--vision requires an explicit vision model and disables batching, speculation and KV quantization"
@@ -2224,6 +2251,8 @@ def main():
         vision=args.vision,
         qwen4_ple_ssd_offload=args.qwen4_ple_ssd_offload,
         context_limit_file=args.context_limit_file,
+        output_limit_file=args.output_limit_file,
+        max_output_tokens=args.max_output_tokens,
     )
 
     logger.info(
@@ -2266,7 +2295,7 @@ def main():
 
         state.telemetry.start_sampling(interval_ms=1000)
         logger.info("Hardware telemetry started", extra={"action": "telemetry_start", "interval_ms": 1000})
-        state.publish_context_limit()
+        state.publish_model_limits()
         logger.info(
             "Server listening",
             extra={"port": args.port, "action": "server_start", "model": args.model},

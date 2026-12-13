@@ -13,6 +13,7 @@ MAX_SCHEMA_DEPTH = 32
 MAX_SCHEMA_NODES = 10_000
 MAX_STRUCTURED_OUTPUT_BYTES = 256 * 1024
 MAX_JSON_DEPTH = 64
+DEFAULT_MAX_OUTPUT_TOKENS = 8192
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SCHEMA_KEYS = {
     "$schema",
@@ -99,7 +100,9 @@ def loads_json(raw: bytes | str) -> Any:
         raise APIRequestError("Request body must be valid JSON without duplicate keys or non-finite numbers.") from None
 
 
-def validate_chat_request(data: dict[str, Any], *, vision: bool = False) -> None:
+def validate_chat_request(
+    data: dict[str, Any], *, vision: bool = False, output_token_limit: int = DEFAULT_MAX_OUTPUT_TOKENS
+) -> None:
     supported = {
         "model",
         "messages",
@@ -142,9 +145,9 @@ def validate_chat_request(data: dict[str, Any], *, vision: bool = False) -> None
         from mlx_flash_compress.vision_runtime import prepare_vision_messages
 
         prepare_vision_messages(messages)
-    max_tokens = data.get("max_completion_tokens", data.get("max_tokens", 256))
-    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= 8192:
-        raise APIRequestError("max_tokens must be an integer from 1 to 8192.")
+    max_tokens = chat_output_tokens(data, output_token_limit)
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= output_token_limit:
+        raise APIRequestError(f"max_tokens must be an integer from 1 to {output_token_limit}.")
     temperature = data.get("temperature", 0.7)
     if not _is_finite_number(temperature) or not 0 <= temperature <= 2:
         raise APIRequestError("temperature must be a finite number from 0 to 2.")
@@ -152,6 +155,10 @@ def validate_chat_request(data: dict[str, Any], *, vision: bool = False) -> None
         raise APIRequestError("stream must be a boolean.")
     if "reasoning_effort" in data and data["reasoning_effort"] != "none":
         raise APIRequestError("Only reasoning_effort=none is currently supported.")
+
+
+def chat_output_tokens(data: dict[str, Any], output_token_limit: int) -> int:
+    return data.get("max_completion_tokens", data.get("max_tokens", min(256, output_token_limit)))
 
 
 @dataclass(frozen=True)
